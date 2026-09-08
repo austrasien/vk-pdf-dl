@@ -1,0 +1,20 @@
+/target
+/download
+*.part
+*.pdf
+.idea/
+*.swp
+*~
+
+# Local runtime / secrets (never commit)
+vk-cookies.txt
+config.json
+**/vk-cookies.txt
+**/config.json
+.last-search.json
+**/last-search.json
+
+# Editor / OS junk
+.DS_Store
+.vscode/
+.cursor/

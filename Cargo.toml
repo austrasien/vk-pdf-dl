@@ -1,0 +1,33 @@
+[package]
+name = "vk-pdf-dl"
+version = "0.1.0"
+edition = "2021"
+description = "Native GTK4/libadwaita downloader for VK board PDF comics"
+license = "MIT"
+
+[dependencies]
+gtk = { version = "0.9", package = "gtk4", features = ["v4_14"] }
+adw = { version = "0.7", package = "libadwaita", features = ["v1_5"] }
+glib = "0.20"
+gio = "0.20"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "cookies"] }
+encoding_rs = "0.8"
+scraper = "0.23"
+url = "2"
+urlencoding = "2"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+once_cell = "1"
+parking_lot = "0.12"
+sanitize-filename = "0.6"
+async-channel = "2"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+aes = "0.8"
+cbc = "0.1"
+cipher = "0.4"
+pbkdf2 = "0.12"
+sha1 = "0.10"
+
+[dev-dependencies]
+pretty_assertions = "1"

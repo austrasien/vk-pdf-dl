@@ -1,0 +1,14 @@
+[Desktop Entry]
+# Example only — not installed as-is. `install-desktop.sh` generates the real
+# entry with @ROOT@ replaced by the checkout path on the machine it runs on.
+# Exec is a direct binary path (no bash -lc) so the session D-Bus / keyring
+# stay available for browser cookie discovery.
+Type=Application
+Name=VK PDF Downloader
+Comment=Download PDF comics from VK discussion boards
+Exec=@ROOT@/target/release/vk-pdf-dl
+Path=@ROOT@
+Icon=folder-download
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true
