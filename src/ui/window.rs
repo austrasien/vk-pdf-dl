@@ -1244,6 +1244,10 @@ fn begin_search(state: Rc<AppState>, resume: Option<BoardScanResume>) {
     let board_log = board.clone();
     let query_log = query.clone();
     let cancel = Arc::clone(&state.search_cancel);
+    let cookies_for_search = state
+        .queue
+        .vk_cookies()
+        .or_else(crate::browser_cookies::discover_vk_cookie_header);
 
     // Seed checkpoint so BoardScan updates have board/query even before first event.
     {
@@ -1270,6 +1274,7 @@ fn begin_search(state: Rc<AppState>, resume: Option<BoardScanResume>) {
     let (tx, rx) = async_channel::unbounded::<SearchMsg>();
     thread::spawn(move || {
         let scan_tx = tx.clone();
+        let cookies = cookies_for_search;
         let res = vk::fetch_search(
             &board,
             &query,
@@ -1284,6 +1289,7 @@ fn begin_search(state: Rc<AppState>, resume: Option<BoardScanResume>) {
             },
             &cancel,
             resume,
+            cookies.as_deref(),
         )
         .map_err(|e| e.to_string());
         let _ = tx.send_blocking(SearchMsg::Done(res));
@@ -1516,14 +1522,22 @@ fn finish_search(
     outcome: SearchOutcome,
 ) {
     let lang = state.lang.get();
-    let fallback_note = outcome.used_board_fallback.then(|| match outcome.engine {
-        SearchEngine::Bing => lang.board_fallback_bing(),
-        SearchEngine::Google => lang.board_fallback_google(),
-        SearchEngine::Brave => lang.board_fallback_brave(),
-    });
+    let fallback_note = if outcome.used_vk_session_search {
+        Some(lang.vk_session_search_note())
+    } else {
+        outcome.used_board_fallback.then(|| match outcome.engine {
+            SearchEngine::Bing => lang.board_fallback_bing(),
+            SearchEngine::Google => lang.board_fallback_google(),
+            SearchEngine::Brave => lang.board_fallback_brave(),
+        })
+    };
 
     let result_msg = if outcome.series.is_empty() {
-        lang.no_series().to_string()
+        if state.queue.vk_cookies().is_some() {
+            lang.no_series_with_session().to_string()
+        } else {
+            lang.no_series().to_string()
+        }
     } else {
         lang.series_found(outcome.series.len())
     };

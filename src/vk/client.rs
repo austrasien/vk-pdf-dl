@@ -8,11 +8,12 @@ use url::Url;
 
 use crate::models::{PdfItem, Series};
 
+use super::parse_search::parse_search;
+use super::parse_topic::parse_topic;
 use super::web_search::{
     is_weak_series_title, parse_bing_results, parse_brave_results, parse_google_results,
     title_from_vk_topic_html,
 };
-use super::{parse_search, parse_topic};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchEngine {
@@ -64,6 +65,10 @@ pub enum VkError {
 }
 
 fn client() -> Result<Client, VkError> {
+    client_with_cookies(None)
+}
+
+fn client_with_cookies(cookies: Option<&str>) -> Result<Client, VkError> {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STR));
     headers.insert(
@@ -80,6 +85,7 @@ fn client() -> Result<Client, VkError> {
         reqwest::header::ACCEPT_ENCODING,
         HeaderValue::from_static("gzip, deflate"),
     );
+    apply_cookie_header(&mut headers, cookies);
     Ok(Client::builder()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -92,17 +98,36 @@ fn client() -> Result<Client, VkError> {
 /// serve a login shell without topic rows (`blst_title`) or doc attachments
 /// (`page_doc_row`).
 fn vk_board_client() -> Result<Client, VkError> {
+    vk_board_client_with_cookies(None)
+}
+
+fn vk_board_client_with_cookies(cookies: Option<&str>) -> Result<Client, VkError> {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STR));
     headers.insert(
         reqwest::header::ACCEPT_LANGUAGE,
         HeaderValue::from_static("fr-FR,fr;q=0.9,en;q=0.8,ru;q=0.7"),
     );
+    apply_cookie_header(&mut headers, cookies);
     Ok(Client::builder()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::limited(10))
         .timeout(std::time::Duration::from_secs(20))
         .build()?)
+}
+
+fn apply_cookie_header(headers: &mut HeaderMap, cookies: Option<&str>) {
+    let Some(c) = cookies.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let value = if c.contains('=') {
+        c.to_string()
+    } else {
+        format!("remixsid={c}")
+    };
+    if let Ok(hv) = HeaderValue::from_str(&value) {
+        headers.insert(reqwest::header::COOKIE, hv);
+    }
 }
 
 pub fn board_url(board_id: &str) -> String {
@@ -124,13 +149,25 @@ pub fn absolute_vk_url(href: &str) -> String {
 
 fn looks_like_login_wall(html: &str) -> bool {
     // Require a real topic anchor — the CSS file also contains the bare string `blst_title`.
-    if html.contains(r#"class="blst_title""#) || html.contains("class='blst_title'") {
+    if html.contains(r#"class="blst_title""#)
+        || html.contains("class='blst_title'")
+        || html.contains(r#"class="bp_topic""#)
+        || html.contains("class='bp_topic'")
+    {
         return false;
     }
     let lower = html.to_ascii_lowercase();
     lower.contains("vk | welcome")
         || lower.contains("id=\"quick_login\"")
         || !html.contains("topic-")
+}
+
+fn board_native_search_url(board_id: &str, query: &str) -> String {
+    format!(
+        "https://vk.ru/board{}?act=search&q={}",
+        board_id.trim(),
+        urlencoding::encode(query.trim())
+    )
 }
 
 fn fetch_html_with(client: &Client, url: &str) -> Result<String, VkError> {
@@ -611,6 +648,8 @@ pub struct SearchOutcome {
     pub series: Vec<Series>,
     /// `true` when the engine returned nothing and we scanned the board instead.
     pub used_board_fallback: bool,
+    /// `true` when hits came from VK `board?act=search` with the user session.
+    pub used_vk_session_search: bool,
     pub engine: SearchEngine,
     /// `true` when the caller cancelled mid-scan (e.g. opened a progressive hit).
     pub cancelled: bool,
@@ -618,6 +657,7 @@ pub struct SearchOutcome {
 
 /// Search series by title.
 ///
+/// 0. If `cookies` is set: VK board native search (`?act=search&q=`) — same as the site UI.
 /// 1. Bing first (least aggressive bot blocking for this query shape).
 /// 2. If still thin, try the engine selected in the UI (Brave/Google/Bing).
 /// 3. Enrich weak titles from each VK topic page.
@@ -633,9 +673,10 @@ pub fn fetch_search(
     on_progress: &dyn Fn(SearchProgress),
     cancel: &AtomicBool,
     resume: Option<BoardScanResume>,
+    cookies: Option<&str>,
 ) -> Result<SearchOutcome, VkError> {
     if let Some(r) = resume {
-        let board_client = Arc::new(vk_board_client()?);
+        let board_client = Arc::new(vk_board_client_with_cookies(cookies)?);
         let mut board_hits = fetch_board_filtered(
             Arc::clone(&board_client),
             board_id,
@@ -652,13 +693,31 @@ pub fn fetch_search(
         return Ok(SearchOutcome {
             series: board_hits,
             used_board_fallback: true,
+            used_vk_session_search: false,
             engine,
             cancelled,
         });
     }
 
+    // Logged-in board search mirrors https://vk.ru/board{ID}?act=search&q=…
+    if let Some(c) = cookies.map(str::trim).filter(|s| !s.is_empty()) {
+        if !cancel.load(Ordering::Relaxed) {
+            if let Ok(hits) = fetch_vk_board_search(board_id, query, c, on_progress, cancel) {
+                if !hits.is_empty() {
+                    return Ok(SearchOutcome {
+                        series: hits,
+                        used_board_fallback: false,
+                        used_vk_session_search: true,
+                        engine,
+                        cancelled: cancel.load(Ordering::Relaxed),
+                    });
+                }
+            }
+        }
+    }
+
     let community = {
-        let probe = client()?;
+        let probe = vk_board_client_with_cookies(cookies)?;
         fetch_community_name(&probe, board_id)
             .or_else(|| default_community_name(board_id).map(str::to_string))
     };
@@ -681,6 +740,7 @@ pub fn fetch_search(
                 return Ok(SearchOutcome {
                     series: Vec::new(),
                     used_board_fallback: false,
+                    used_vk_session_search: false,
                     engine,
                     cancelled: true,
                 });
@@ -700,6 +760,7 @@ pub fn fetch_search(
                 return Ok(SearchOutcome {
                     series: Vec::new(),
                     used_board_fallback: false,
+                    used_vk_session_search: false,
                     engine,
                     cancelled: true,
                 });
@@ -717,6 +778,7 @@ pub fn fetch_search(
         return Ok(SearchOutcome {
             series: Vec::new(),
             used_board_fallback: false,
+            used_vk_session_search: false,
             engine,
             cancelled: true,
         });
@@ -741,13 +803,14 @@ pub fn fetch_search(
         return Ok(SearchOutcome {
             series,
             used_board_fallback: false,
+            used_vk_session_search: false,
             engine,
             cancelled: false,
         });
     }
 
     // Fresh minimal client for the board crawl (see `vk_board_client`).
-    let board_client = Arc::new(vk_board_client()?);
+    let board_client = Arc::new(vk_board_client_with_cookies(cookies)?);
     let mut board_hits = fetch_board_filtered(
         Arc::clone(&board_client),
         board_id,
@@ -764,9 +827,50 @@ pub fn fetch_search(
     Ok(SearchOutcome {
         series: board_hits,
         used_board_fallback: true,
+        used_vk_session_search: false,
         engine,
         cancelled,
     })
+}
+
+/// Same path as the VK board UI: `?act=search&q=` (needs a logged-in session).
+fn fetch_vk_board_search(
+    board_id: &str,
+    query: &str,
+    cookies: &str,
+    on_progress: &dyn Fn(SearchProgress),
+    cancel: &AtomicBool,
+) -> Result<Vec<Series>, VkError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let client = Arc::new(vk_board_client_with_cookies(Some(cookies))?);
+    let url = board_native_search_url(board_id, query);
+    let html = fetch_html_with(&client, &url)?;
+    if looks_like_login_wall(&html) {
+        return Err(VkError::Message(
+            "VK board search needs a logged-in session (login wall).".into(),
+        ));
+    }
+    let mut series = parse_search(&html);
+    // Deduplicate + stable title sort.
+    let mut seen = std::collections::HashSet::new();
+    series.retain(|s| seen.insert(s.url.clone()));
+    series.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+    });
+    for s in &series {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        on_progress(SearchProgress::Series(s.clone()));
+    }
+    if !series.is_empty() {
+        enrich_series_titles(&client, &mut series);
+    }
+    Ok(series)
 }
 
 /// Fill placeholder titles (`topic-…`, bare URLs) from each topic page `<title>` / og:title.

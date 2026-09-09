@@ -326,6 +326,24 @@ impl Lang {
         }
     }
 
+    pub fn no_series_with_session(self) -> &'static str {
+        match self {
+            Self::Fr => {
+                "Aucun topic trouvé avec ta session VK. Vérifie l’orthographe ou le board."
+            }
+            Self::En => {
+                "No topic found with your VK session. Check spelling or the board ID."
+            }
+        }
+    }
+
+    pub fn vk_session_search_note(self) -> &'static str {
+        match self {
+            Self::Fr => "Recherche board VK (session) :",
+            Self::En => "VK board search (session):",
+        }
+    }
+
     pub fn series_found(self, n: usize) -> String {
         match self {
             Self::Fr => format!("{n} série(s) trouvée(s)."),

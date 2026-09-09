@@ -13,6 +13,9 @@ pub fn parse_search(html: &str) -> Vec<Series> {
     // misses `a.blst_title` rows that a simple string scan still finds.
     parse_blst_titles_raw(html, &mut out, &mut seen);
 
+    // Logged-in board search (`?act=search&q=`) renders hits as `bp_topic` links.
+    parse_bp_topic_titles_raw(html, &mut out, &mut seen);
+
     if out.is_empty() {
         let document = Html::parse_document(html);
         if let Ok(sel) = Selector::parse("a.blst_title") {
@@ -41,7 +44,7 @@ pub fn parse_search(html: &str) -> Vec<Series> {
                 if title.is_empty() || title.chars().all(|c| c.is_ascii_digit()) {
                     continue;
                 }
-                if href.contains("offset=") || href.contains("scroll=") {
+                if href.contains("offset=") || href.contains("scroll=") || href.contains("post=") {
                     continue;
                 }
                 push_series(&mut out, &mut seen, href, &title);
@@ -55,10 +58,59 @@ pub fn parse_search(html: &str) -> Vec<Series> {
 fn clean_title(raw: &str) -> String {
     let t = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     // VK sometimes leaves entities in attribute-less inner HTML.
-    t.replace("&amp;", "&")
-        .replace("&#39;", "'")
-        .replace("&quot;", "\"")
-        .replace("&nbsp;", " ")
+    decode_basic_entities(&t)
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        if let Some(semi) = rest.find(';') {
+            let ent = &rest[..=semi];
+            let decoded = match ent {
+                "&amp;" => Some("&"),
+                "&lt;" => Some("<"),
+                "&gt;" => Some(">"),
+                "&quot;" => Some("\""),
+                "&nbsp;" | "&#160;" => Some(" "),
+                "&#39;" | "&apos;" => Some("'"),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push_str(ch);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+            // Numeric &#201; / &#xC9;
+            if let Some(num) = ent
+                .strip_prefix("&#x")
+                .or_else(|| ent.strip_prefix("&#X"))
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                if let Ok(code) = u32::from_str_radix(num, 16) {
+                    if let Some(c) = char::from_u32(code) {
+                        out.push(c);
+                        rest = &rest[semi + 1..];
+                        continue;
+                    }
+                }
+            } else if let Some(num) = ent.strip_prefix("&#").and_then(|s| s.strip_suffix(';')) {
+                if let Ok(code) = num.parse::<u32>() {
+                    if let Some(c) = char::from_u32(code) {
+                        out.push(c);
+                        rest = &rest[semi + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push('&');
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn push_series(out: &mut Vec<Series>, seen: &mut std::collections::HashSet<String>, href: &str, title: &str) {
@@ -98,6 +150,49 @@ fn parse_blst_titles_raw(
                 continue;
             }
             push_series(out, seen, href, &title);
+        }
+    }
+}
+
+/// `?act=search` hits: `<span class="bp_topic">… in the topic <a href="/topic-…">TITLE</a>`
+fn parse_bp_topic_titles_raw(
+    html: &str,
+    out: &mut Vec<Series>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    for marker in [r#"class="bp_topic""#, r#"class='bp_topic'"#] {
+        let mut from = 0usize;
+        while let Some(rel) = html[from..].find(marker) {
+            let start = from + rel;
+            let window_end = (start + 800).min(html.len());
+            let window = &html[start..window_end];
+            from = start + marker.len();
+
+            // Prefer the topic title link (no post=), not "Go to the comment".
+            let mut href_from = 0usize;
+            while let Some(rel_h) = window[href_from..].find("href=") {
+                let abs = href_from + rel_h;
+                let Some(href) = anchor_href(&window[abs..]) else {
+                    href_from = abs + 5;
+                    continue;
+                };
+                href_from = abs + 5;
+                if !href.contains("topic-") || href.contains("post=") || href.contains("offset=") {
+                    continue;
+                }
+                let Some(title_raw) = anchor_inner_text(&window[abs..]) else {
+                    continue;
+                };
+                let title = clean_title(&title_raw);
+                if title.is_empty()
+                    || title.chars().all(|c| c.is_ascii_digit())
+                    || title.eq_ignore_ascii_case("go to the comment")
+                {
+                    continue;
+                }
+                push_series(out, seen, href, &title);
+                break;
+            }
         }
     }
 }
@@ -166,17 +261,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_live_shaped_tintin_row() {
+    fn parses_bp_topic_search_hit() {
         let html = r#"
-        <div class="blst_title_wrap">
-          <a class="blst_title" href="/topic-203785966_47429115" onclick="return nav.go(this, event)">TINTIN</a>
+        <div class="bp_info">
+          <span class="bp_topic">&#8194;in the topic <a href="/topic-203785966_47466297" onclick="return Board.searchGo(this, event)">LES L&#201;GENDAIRES</a></span>
         </div>
-        <div class="blst_title_wrap">
-          <a class="blst_title" href="/topic-203785966_47499018">TINTIN - PARODIES, PASTICHES &amp; PIRATES</a>
+        <div class="bp_info">
+          <span class="bp_topic">in the topic <a href="/topic-203785966_111">VOS DEMANDES / YOUR REQUESTS</a></span>
         </div>"#;
         let series = parse_search(html);
         assert_eq!(series.len(), 2);
-        assert!(series.iter().any(|s| s.title == "TINTIN"));
-        assert!(series.iter().any(|s| s.title.contains("PARODIES") && s.title.contains('&')));
+        assert!(series.iter().any(|s| s.title == "LES LÉGENDAIRES"));
+        assert!(series.iter().any(|s| s.title.contains("VOS DEMANDES")));
+    }
+
+    #[test]
+    fn decodes_numeric_entities() {
+        assert_eq!(decode_basic_entities("L&#201;GENDAIRES"), "LÉGENDAIRES");
+        assert_eq!(decode_basic_entities("A &amp; B"), "A & B");
     }
 }

@@ -45,6 +45,8 @@ pub struct SearchLog {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub used_board_fallback: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_vk_session_search: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub series_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub series: Vec<SeriesLog>,
@@ -105,6 +107,7 @@ pub fn mark_running(board_id: &str, query: &str, engine: SearchEngine) -> u64 {
         query: query.to_string(),
         engine: engine_name(engine).to_string(),
         used_board_fallback: None,
+        used_vk_session_search: None,
         series_count: None,
         series: Vec::new(),
         error: None,
@@ -140,6 +143,7 @@ pub fn mark_done(
         query: query.to_string(),
         engine: engine_name(outcome.engine).to_string(),
         used_board_fallback: Some(outcome.used_board_fallback),
+        used_vk_session_search: Some(outcome.used_vk_session_search),
         series_count: Some(series.len()),
         series,
         error: None,
@@ -164,6 +168,7 @@ pub fn mark_error(
         query: query.to_string(),
         engine: engine_name(engine).to_string(),
         used_board_fallback: None,
+        used_vk_session_search: None,
         series_count: None,
         series: Vec::new(),
         error: Some(error.to_string()),
@@ -198,6 +203,7 @@ pub fn mark_cancelled(
         query: query.to_string(),
         engine: engine_name(engine).to_string(),
         used_board_fallback: None,
+        used_vk_session_search: None,
         series_count: Some(series_log.len()),
         series: series_log,
         error: None,
