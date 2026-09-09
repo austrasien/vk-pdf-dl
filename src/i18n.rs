@@ -419,10 +419,10 @@ impl Lang {
                 "Could not extract the document link (expired link or HTML preview).".into()
             }
             (Self::Fr, "vk_login_required") => {
-                "VK exige une session connectée. Ouvre vk.ru dans ton navigateur, connecte-toi, puis réessaie (l’app relit les cookies auto).".into()
+                "Session VK refusée ou expirée. Ouvre vk.ru dans Brave/Chrome, connecte-toi, ouvre un PDF une fois, puis clique « Recharger depuis le navigateur » et Retry.".into()
             }
             (Self::En, "vk_login_required") => {
-                "VK requires a logged-in session. Open vk.ru in your browser, sign in, then retry (the app re-reads cookies automatically).".into()
+                "VK session rejected or expired. Open vk.ru in Brave/Chrome, sign in, open a PDF once, then click “Reload from browser” and Retry.".into()
             }
             (Self::Fr, "cancelled") => "Téléchargement arrêté.".into(),
             (Self::En, "cancelled") => "Download stopped.".into(),
@@ -554,6 +554,13 @@ impl Lang {
         match self {
             Self::Fr => format!("{count} fichiers téléchargés avec succès."),
             Self::En => format!("{count} files downloaded successfully."),
+        }
+    }
+
+    pub fn notify_done_click_hint(self) -> &'static str {
+        match self {
+            Self::Fr => "Clique pour ouvrir le dossier de téléchargement.",
+            Self::En => "Click to open the download folder.",
         }
     }
 

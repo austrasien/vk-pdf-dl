@@ -26,10 +26,20 @@ fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     let diagnose = args.iter().any(|a| a == "--diagnose-cookies");
     let cli_auto = args.iter().any(|a| a == "--auto-search");
-    args.retain(|a| a != "--auto-search" && a != "--diagnose-cookies");
+    let probe_idx = args.iter().position(|a| a == "--probe-doc");
+    let probe_url = probe_idx.and_then(|i| args.get(i + 1).cloned());
+    args.retain(|a| a != "--auto-search" && a != "--diagnose-cookies" && a != "--probe-doc");
+    if let Some(ref u) = probe_url {
+        args.retain(|a| a != u);
+    }
 
     if diagnose {
         println!("{}", browser_cookies::diagnose_cookies());
+        return;
+    }
+
+    if let Some(url) = probe_url {
+        print!("{}", download::probe_doc_download(&url));
         return;
     }
 

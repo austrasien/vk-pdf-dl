@@ -1925,29 +1925,60 @@ fn maybe_notify_batch_done(state: &AppState) {
     state.notify_sent.set(true);
     let msg = state.lang.get().notify_done(ok);
     show_status(state, &msg);
-    notify_downloads_done(state.lang.get(), ok);
+    notify_downloads_done(state.lang.get(), ok, &state.queue.download_dir());
 }
 
-fn notify_downloads_done(lang: Lang, count: usize) {
+fn notify_downloads_done(lang: Lang, count: usize, download_dir: &Path) {
     let msg = lang.notify_done(count);
+    let hint = lang.notify_done_click_hint();
+    let _ = std::fs::create_dir_all(download_dir);
+    let dir = download_dir.to_path_buf();
+
+    // Omarchy: click runs --exec (xdg-open on the user-configured download folder).
     let sent = Command::new("omarchy-notification-send")
-        .args([
-            "--app-name",
-            APP_TITLE,
-            "-u",
-            "normal",
-            "-i",
-            "folder-download",
-            &msg,
-        ])
+        .arg("--app-name")
+        .arg(APP_TITLE)
+        .arg("-u")
+        .arg("normal")
+        .arg("-i")
+        .arg("folder-download")
+        .arg(&msg)
+        .arg(hint)
+        .arg("--exec")
+        .arg("xdg-open")
+        .arg(&dir)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if !sent {
-        let _ = Command::new("notify-send")
-            .args(["-a", APP_TITLE, "-i", "folder-download", APP_TITLE, &msg])
-            .status();
+
+    if sent {
+        return;
     }
+
+    // Fallback: notify-send actions + wait in a background thread.
+    let msg2 = msg.clone();
+    thread::spawn(move || {
+        let output = Command::new("notify-send")
+            .args([
+                "-a",
+                APP_TITLE,
+                "-i",
+                "folder-download",
+                "-A",
+                "default=Open",
+                "--wait",
+                APP_TITLE,
+                &msg2,
+            ])
+            .output();
+        let action = output
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if action == "default" || action == "0" {
+            let _ = Command::new("xdg-open").arg(&dir).status();
+        }
+    });
 }
 
 fn load_app_css() {

@@ -213,18 +213,29 @@ fn read_chromium_vk_cookies(db_path: &Path, secret_app: &str, label: &str) -> Op
         return None;
     }
 
+    // Pull the full VK session surface Brave actually sends — remixsid alone is not
+    // enough for /doc… (VK 302s to login.vk.ru). Prefer one host's coherent set.
     let mut stmt = conn
         .prepare(
             "SELECT host_key, name, encrypted_value, COALESCE(last_access_utc, 0)
              FROM cookies
-             WHERE name IN ('remixsid','remixnsid','remixstid','remixstlid','remixlgck','remixlang','remixdt')
-               AND (host_key LIKE '%vk.ru%' OR host_key LIKE '%vk.com%')
+             WHERE (host_key LIKE '%vk.ru%' OR host_key LIKE '%vk.com%')
+               AND host_key NOT LIKE '%login.%'
+               AND host_key NOT LIKE '%id.vk%'
+               AND host_key NOT LIKE '%bid.vk%'
+               AND host_key NOT LIKE 'dev.vk%'
+               AND (
+                    name LIKE 'remix%'
+                 OR name IN ('httoken')
+               )
              ORDER BY last_access_utc DESC",
         )
         .ok()?;
 
-    let mut values: std::collections::HashMap<String, (String, i64)> =
+    // host_key -> rows; we'll merge vk.ru / .vk.ru (and vk.com) into one bucket.
+    let mut by_host: std::collections::HashMap<String, Vec<(String, Vec<u8>, i64)>> =
         std::collections::HashMap::new();
+
     let rows = stmt
         .query_map([], |row| {
             let host: String = row.get(0)?;
@@ -235,53 +246,113 @@ fn read_chromium_vk_cookies(db_path: &Path, secret_app: &str, label: &str) -> Op
         })
         .ok()?;
 
-    let mut best_access = 0i64;
     for row in rows.flatten() {
-        let (_host, name, enc, access) = row;
-        if values.contains_key(&name) {
+        let (host, name, enc, access) = row;
+        if !is_useful_vk_cookie_name(&name) {
             continue;
         }
-        let mut plain = None;
-        for key in &keys {
-            if let Some(p) = decrypt_chromium_value(key, &enc) {
-                plain = Some(p);
-                break;
+        by_host.entry(host).or_default().push((name, enc, access));
+    }
+
+    // Merge into site buckets so host-only `vk.ru` cookies (remixnsid) join `.vk.ru`.
+    let mut buckets: std::collections::HashMap<String, Vec<(String, Vec<u8>, i64)>> =
+        std::collections::HashMap::new();
+    for (host, rows) in by_host {
+        let bucket = if host.ends_with("vk.ru") {
+            "vk.ru"
+        } else if host.ends_with("vk.com") {
+            "vk.com"
+        } else {
+            continue;
+        };
+        buckets.entry(bucket.into()).or_default().extend(rows);
+    }
+
+    let mut best: Option<(i64, String, std::collections::HashMap<String, String>)> = None;
+    for (bucket, rows) in buckets {
+        let mut rows = rows;
+        rows.sort_by(|a, b| b.2.cmp(&a.2));
+        let mut map = std::collections::HashMap::new();
+        let mut best_access = 0i64;
+        for (name, enc, access) in rows {
+            best_access = best_access.max(access);
+            if map.contains_key(&name) {
+                continue;
+            }
+            let mut plain = None;
+            for key in &keys {
+                if let Some(p) = decrypt_chromium_value(key, &enc) {
+                    plain = Some(p);
+                    break;
+                }
+            }
+            if let Some(plain) = plain {
+                if !plain.is_empty() {
+                    map.insert(name, plain);
+                }
             }
         }
-        if let Some(plain) = plain {
-            if !plain.is_empty() {
-                best_access = best_access.max(access);
-                values.insert(name, (plain, access));
-            }
+        let Some(sid) = map.get("remixsid") else {
+            continue;
+        };
+        if sid.len() < 10 {
+            continue;
+        }
+        // Prefer freshest bucket; tie-break toward vk.ru (Brave Origin default).
+        let score = best_access + i64::from(bucket == "vk.ru");
+        let better = best
+            .as_ref()
+            .map(|(s, _, _)| score >= *s)
+            .unwrap_or(true);
+        if better {
+            best = Some((score, bucket, map));
         }
     }
 
-    let remix = values.get("remixsid")?.0.clone();
-    if remix.len() < 10 {
+    let Some((last_access, host, map)) = best else {
         let _ = fs::remove_file(&tmp);
         return None;
-    }
+    };
 
-    let mut parts = vec![format!("remixsid={remix}")];
-    for k in [
-        "remixnsid",
-        "remixstid",
-        "remixstlid",
-        "remixlgck",
-        "remixlang",
-        "remixdt",
-    ] {
-        if let Some((v, _)) = values.get(k) {
-            parts.push(format!("{k}={v}"));
-        }
-    }
+    let mut names: Vec<String> = map.keys().cloned().collect();
+    names.sort_by(|a, b| match (a.as_str() == "remixsid", b.as_str() == "remixsid") {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.cmp(b),
+    });
+    let parts: Vec<String> = names
+        .iter()
+        .filter_map(|n| map.get(n).map(|v| format!("{n}={v}")))
+        .collect();
 
     let _ = fs::remove_file(&tmp);
     Some(CookieHit {
         cookie_header: parts.join("; "),
-        last_access: best_access,
-        source: label.to_string(),
+        last_access,
+        source: format!("{label}/{host}"),
     })
+}
+
+fn is_useful_vk_cookie_name(name: &str) -> bool {
+    matches!(
+        name,
+        "remixsid"
+            | "remixnsid"
+            | "remixstid"
+            | "remixstlid"
+            | "remixlgck"
+            | "remixlang"
+            | "remixdt"
+            | "remixuas"
+            | "remixua"
+            | "remixuacck"
+            | "remixgp"
+            | "remixsuc"
+            | "remixdmgr"
+            | "remixsf"
+            | "remixseenads"
+            | "httoken"
+    )
 }
 
 fn libsecret_all_passwords(app: &str) -> Vec<Vec<u8>> {
@@ -606,7 +677,18 @@ pub fn diagnose_cookies() -> String {
     lines.push(format!(
         "discover result: {}",
         match &hit {
-            Some(h) => format!("OK header_len={}", h.len()),
+            Some(h) => {
+                let keys: Vec<&str> = h
+                    .split(';')
+                    .filter_map(|p| p.trim().split_once('=').map(|(k, _)| k.trim()))
+                    .collect();
+                format!(
+                    "OK header_len={} n_keys={} keys=[{}]",
+                    h.len(),
+                    keys.len(),
+                    keys.join(",")
+                )
+            }
             None => "FAILED (no remixsid)".into(),
         }
     ));

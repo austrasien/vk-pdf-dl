@@ -9,8 +9,10 @@ use std::thread;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{HeaderMap, HeaderValue, LOCATION, USER_AGENT};
+use reqwest::redirect::Policy;
+use url::Url;
 
 use crate::models::{clean_pdf_title, DownloadJob, DownloadStatus, PdfItem};
 
@@ -322,29 +324,124 @@ fn part_len(dest: &Path) -> u64 {
 }
 
 fn build_client(cookies: Option<&str>) -> Result<Client, reqwest::Error> {
+    // Match `vk_board_client`: a rich `Accept` makes VK serve a login shell.
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STR));
     headers.insert(
         reqwest::header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("fr-FR,fr;q=0.9,en;q=0.8"),
+        HeaderValue::from_static("fr-FR,fr;q=0.9,en;q=0.8,ru;q=0.7"),
     );
+
     if let Some(c) = cookies.map(str::trim).filter(|s| !s.is_empty()) {
-        // Accept either `remixsid=…` or a full Cookie header.
         let value = if c.contains('=') {
             c.to_string()
         } else {
             format!("remixsid={c}")
         };
+        // Prefer an explicit Cookie header over a jar: jar + auto-redirect interacted
+        // badly with login.vk.ru, and a dead remixsid must still surface as 302 we handle.
         if let Ok(hv) = HeaderValue::from_str(&value) {
             headers.insert(reqwest::header::COOKIE, hv);
         }
     }
+
+    // Policy::none MUST stay last among policy knobs: we follow redirects manually in
+    // `get_follow` (VK sometimes emits host-like Location values that break reqwest).
     Client::builder()
         .default_headers(headers)
-        .cookie_store(true)
-        .redirect(reqwest::redirect::Policy::limited(15))
         .timeout(Duration::from_secs(300))
+        .redirect(Policy::none())
         .build()
+}
+
+/// GET with manual redirect following. Maps VK login walls to `vk_login_required`.
+fn get_follow(
+    client: &Client,
+    url: &str,
+    referer: &str,
+) -> Result<Response, String> {
+    get_follow_with_range(client, url, referer, 0)
+}
+
+fn get_follow_with_range(
+    client: &Client,
+    url: &str,
+    referer: &str,
+    range_from: u64,
+) -> Result<Response, String> {
+    let mut current = url.to_string();
+    let mut referer = referer.to_string();
+    for _ in 0..16 {
+        let mut req = client
+            .get(&current)
+            .header(reqwest::header::REFERER, &referer);
+        if range_from > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={range_from}-"));
+        }
+        let resp = req.send().map_err(map_reqwest_err)?;
+        let status = resp.status();
+        if !status.is_redirection() {
+            return Ok(resp);
+        }
+        let loc = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "http:redirect without Location".to_string())?;
+        let next = normalize_redirect_location(&current, loc)?;
+        if is_vk_login_url(&next) {
+            return Err("vk_login_required".into());
+        }
+        referer = current;
+        current = next;
+    }
+    Err("http:too many redirects".into())
+}
+
+fn normalize_redirect_location(base: &str, loc: &str) -> Result<String, String> {
+    let loc = loc.trim();
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Ok(loc.to_string());
+    }
+    if let Some(rest) = loc.strip_prefix("//") {
+        return Ok(format!("https://{rest}"));
+    }
+    // VK sometimes emits a host-like Location without a scheme (`login.vk.ru/…`).
+    // reqwest's auto-follow then blows up with "error following redirect".
+    if looks_like_host_relative(loc) {
+        return Ok(format!("https://{loc}"));
+    }
+    let base_url = Url::parse(base).map_err(|e| format!("http:{e}"))?;
+    base_url
+        .join(loc)
+        .map(|u| u.to_string())
+        .map_err(|e| format!("http:{e}"))
+}
+
+fn looks_like_host_relative(loc: &str) -> bool {
+    let host = loc.split('/').next().unwrap_or("");
+    if host.is_empty() || host.contains(' ') || !host.contains('.') {
+        return false;
+    }
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && host.split('.').count() >= 2
+}
+
+fn is_vk_login_url(url: &str) -> bool {
+    let Ok(u) = Url::parse(url) else {
+        let lower = url.to_ascii_lowercase();
+        return lower.contains("login.vk.") || lower.contains("/login");
+    };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    host == "login.vk.ru"
+        || host == "login.vk.com"
+        || host.ends_with(".login.vk.ru")
+        || host.ends_with(".login.vk.com")
+        || ((host == "vk.ru" || host == "vk.com" || host == "m.vk.ru" || host == "m.vk.com")
+            && u.path().to_ascii_lowercase().starts_with("/login"))
 }
 
 fn download_one(
@@ -363,11 +460,7 @@ fn download_one(
 
     // Resume when a previous attempt left bytes behind.
     let existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    let mut req = client.get(&url).header(reqwest::header::REFERER, &job.url);
-    if existing > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
-    }
-    let mut resp = req.send().map_err(http_err)?;
+    let mut resp = get_follow_with_range(client, &url, &job.url, existing)?;
     let status = resp.status();
 
     // Server says the requested range is past the end: the `.part` already holds everything.
@@ -469,7 +562,200 @@ fn io_err(e: std::io::Error) -> String {
 }
 
 fn http_err(e: reqwest::Error) -> String {
+    map_reqwest_err(e)
+}
+
+fn map_reqwest_err(e: reqwest::Error) -> String {
     format!("http:{e}")
+}
+
+/// CLI / debug: exercise the same download resolve path. Never prints cookie values.
+pub fn probe_doc_download(doc_url: &str) -> String {
+    let cookies = crate::browser_cookies::discover_vk_cookie_header();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "cookies={}\n",
+        match &cookies {
+            Some(c) => format!("yes len={} keys={}", c.len(), c.split(';').count()),
+            None => "no".into(),
+        }
+    ));
+    let client = match build_client(cookies.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            out.push_str(&format!("build_client_err={e}\n"));
+            return out;
+        }
+    };
+    out.push_str("client=ok redirect=manual\n");
+
+    let viewer = absolute_doc_url(doc_url);
+    match get_follow(&client, &viewer, "https://vk.ru/") {
+        Ok(resp) => {
+            out.push_str(&format!(
+                "viewer status={} url_host={} url_path_len={} ctype={}\n",
+                resp.status().as_u16(),
+                resp.url().host_str().unwrap_or("?"),
+                resp.url().path().len(),
+                resp.headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+            ));
+            match resp.text() {
+                Ok(html) => {
+                    out.push_str(&format!(
+                        "viewer bytes={} docUrl={} psv4={} err404={} login_wall={}\n",
+                        html.len(),
+                        html.contains("docUrl"),
+                        html.contains("psv4"),
+                        html.contains("err404"),
+                        html_looks_like_login_wall(&html)
+                    ));
+                    if std::env::var_os("VK_PDF_DL_DUMP").is_some() {
+                        let dump = std::path::Path::new("/tmp/vk-doc-viewer.html");
+                        let _ = std::fs::write(dump, &html);
+                        out.push_str(&format!("dumped {}\n", dump.display()));
+                    }
+                    for needle in [
+                        "doc_url",
+                        "userapi.com",
+                        "Docs.",
+                        "al_docs",
+                        "docDownload",
+                        "ajax.php",
+                        "z=doc",
+                        "page_doc",
+                        "application/pdf",
+                        "getDoc",
+                        "docUrl\\u",
+                        "\"url\":\"",
+                        "viewer.js",
+                        "doc_player",
+                    ] {
+                        let n = html.matches(needle).count();
+                        if n > 0 {
+                            out.push_str(&format!("  hit[{needle}]={n}\n"));
+                        }
+                    }
+                    // Heuristic: collect interesting assignment-like snippets.
+                    let mut interesting = 0u32;
+                    for (i, _) in html.match_indices("http") {
+                        if interesting >= 12 {
+                            break;
+                        }
+                        let end = (i + 120).min(html.len());
+                        let chunk = &html[i..end];
+                        let lower = chunk.to_ascii_lowercase();
+                        if lower.contains("pdf")
+                            || lower.contains("doc")
+                            || lower.contains("psv")
+                            || lower.contains("userapi")
+                            || lower.contains("download")
+                        {
+                            interesting += 1;
+                            out.push_str(&format!(
+                                "  urlish={}\n",
+                                redact_long_tokens(&chunk.chars().take(100).collect::<String>())
+                            ));
+                        }
+                    }
+                    // Try direct dl=1 / api=1 on the same client.
+                    for suffix in ["&dl=1", "?dl=1", "&api=1&no_preview=1", "?api=1&no_preview=1"] {
+                        let u = if viewer.contains('?') && suffix.starts_with('?') {
+                            format!("{viewer}&{}", &suffix[1..])
+                        } else if !viewer.contains('?') && suffix.starts_with('&') {
+                            format!("{viewer}?{}", &suffix[1..])
+                        } else {
+                            format!("{viewer}{suffix}")
+                        };
+                        match get_follow(&client, &u, &viewer) {
+                            Ok(r) => {
+                                let st = r.status().as_u16();
+                                let ct = r
+                                    .headers()
+                                    .get(reqwest::header::CONTENT_TYPE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let bytes = r.bytes().unwrap_or_default();
+                                let magic = bytes
+                                    .get(..4)
+                                    .map(|b| format!("{b:?}"))
+                                    .unwrap_or_else(|| "-".into());
+                                out.push_str(&format!(
+                                    "  try {suffix} -> status={st} ctype={ct} magic={magic} len={}\n",
+                                    bytes.len()
+                                ));
+                            }
+                            Err(e) => out.push_str(&format!("  try {suffix} -> err={e}\n")),
+                        }
+                    }
+                    if let Some(cdn) = extract_doc_url_from_viewer(&html) {
+                        let cdn = ensure_dl_query(&cdn);
+                        out.push_str(&format!(
+                            "cdn host={} path_len={}\n",
+                            Url::parse(&cdn)
+                                .ok()
+                                .and_then(|u| u.host_str().map(|s| s.to_string()))
+                                .unwrap_or_else(|| "?".into()),
+                            Url::parse(&cdn).map(|u| u.path().len()).unwrap_or(0)
+                        ));
+                        match get_follow(&client, &cdn, &viewer) {
+                            Ok(r) => out.push_str(&format!(
+                                "cdn_get status={} ctype={} bytes_hint={:?}\n",
+                                r.status().as_u16(),
+                                r.headers()
+                                    .get(reqwest::header::CONTENT_TYPE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or(""),
+                                r.content_length()
+                            )),
+                            Err(e) => out.push_str(&format!("cdn_get_err={e}\n")),
+                        }
+                    } else {
+                        out.push_str("cdn=none\n");
+                        match resolve_real_pdf_url(&client, doc_url) {
+                            Ok(u) => out.push_str(&format!(
+                                "resolve_ok host={}\n",
+                                Url::parse(&u)
+                                    .ok()
+                                    .and_then(|x| x.host_str().map(|s| s.to_string()))
+                                    .unwrap_or_else(|| "?".into())
+                            )),
+                            Err(e) => out.push_str(&format!("resolve_err={e}\n")),
+                        }
+                    }
+                }
+                Err(e) => out.push_str(&format!("viewer_body_err={e}\n")),
+            }
+        }
+        Err(e) => out.push_str(&format!("viewer_err={e}\n")),
+    }
+    out
+}
+
+fn redact_long_tokens(s: &str) -> String {
+    let mut out = String::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut String| {
+        if cur.len() >= 18 {
+            out.push('…');
+        } else {
+            out.push_str(cur);
+        }
+        cur.clear();
+    };
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            cur.push(c);
+        } else {
+            flush(&mut cur, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
 }
 
 /// `Content-Range: bytes 100-999/1000` → `Some(1000)`.
@@ -488,12 +774,11 @@ fn resolve_real_pdf_url(client: &Client, doc_url: &str) -> Result<String, String
         return Ok(ensure_dl_query(doc_url));
     }
 
-    let viewer = absolute_doc_url(doc_url);
-    let html = client
-        .get(&viewer)
-        .header(reqwest::header::REFERER, "https://vk.ru/")
-        .send()
-        .map_err(http_err)?
+    // Session cookies are freshest on vk.ru; vk.com often 302s to login with the same jar.
+    let viewer = absolute_doc_url(doc_url)
+        .replacen("https://vk.com/", "https://vk.ru/", 1)
+        .replacen("http://vk.com/", "https://vk.ru/", 1);
+    let html = get_follow(client, &viewer, "https://vk.ru/")?
         .error_for_status()
         .map_err(http_err)?
         .text()
@@ -502,18 +787,23 @@ fn resolve_real_pdf_url(client: &Client, doc_url: &str) -> Result<String, String
     if viewer_doc_url_is_blocked(&html) {
         return Err("vk_login_required".into());
     }
-
-    if let Some(cdn) = extract_doc_url_from_viewer(&html) {
-        return Ok(ensure_dl_query(&cdn));
+    if html_looks_like_login_wall(&html) {
+        return Err("vk_login_required".into());
+    }
+    if html_doc_unavailable(&html) {
+        return Err("no_doc_url".into());
     }
 
-    // Fallback that works with a warm cookie jar + Referer
+    // Prefer a CDN link that actually looks like a PDF (skip jpg/png previews).
+    if let Some(cdn) = extract_doc_url_from_viewer(&html) {
+        if cdn_looks_like_pdf(&cdn, &html) {
+            return Ok(ensure_dl_query(&cdn));
+        }
+    }
+
+    // Fallback: api=1&no_preview=1 often streams the real PDF bytes.
     let api_url = append_query(&viewer, &[("api", "1"), ("no_preview", "1")]);
-    let probe = client
-        .get(&api_url)
-        .header(reqwest::header::REFERER, &viewer)
-        .send()
-        .map_err(http_err)?;
+    let probe = get_follow(client, &api_url, &viewer)?;
     let status = probe.status();
     let final_url = probe.url().clone();
     if status.is_success() {
@@ -523,18 +813,69 @@ fn resolve_real_pdf_url(client: &Client, doc_url: &str) -> Result<String, String
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ctype.contains("pdf") || is_cdn_pdf_url(final_url.as_str()) {
+        if ctype.contains("pdf")
+            || is_cdn_pdf_url(final_url.as_str())
+            || final_url.as_str().to_ascii_lowercase().contains(".pdf")
+        {
             drop(probe);
-            return Ok(final_url.to_string());
+            return Ok(if ctype.contains("pdf") && final_url.as_str().contains("api=1") {
+                final_url.to_string()
+            } else if ctype.contains("pdf") {
+                // Body was the PDF itself at this URL.
+                api_url
+            } else {
+                final_url.to_string()
+            });
         }
-        if final_url.as_str().contains(".pdf") {
+        // Even without a PDF content-type, this endpoint is the classic download URL.
+        // Let download_one verify the magic bytes.
+        if ctype.contains("octet-stream") || ctype.is_empty() || ctype.contains("binary") {
             drop(probe);
-            return Ok(final_url.to_string());
+            return Ok(api_url);
         }
     }
     drop(probe);
 
     Err("no_doc_url".into())
+}
+
+fn html_doc_unavailable(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("file is unavailable")
+        || lower.contains("has been deleted")
+        || lower.contains("файл недоступен")
+        || lower.contains("был удалён")
+        || lower.contains("был удален")
+}
+
+fn cdn_looks_like_pdf(cdn: &str, html: &str) -> bool {
+    let u = cdn.to_ascii_lowercase();
+    if u.contains(".pdf") {
+        return true;
+    }
+    if u.contains(".jpg") || u.contains(".jpeg") || u.contains(".png") || u.contains(".webp") {
+        return false;
+    }
+    // docExt from viewer JSON when present
+    if let Some(ext) = html
+        .split("\"docExt\"")
+        .nth(1)
+        .and_then(|s| s.split('"').nth(1))
+    {
+        return ext.eq_ignore_ascii_case("pdf");
+    }
+    // Unknown extension on psv4 — allow; magic check later.
+    is_cdn_pdf_url(cdn)
+}
+
+fn html_looks_like_login_wall(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    // Viewer HTML for anonymous/expired sessions often bounces into the login chrome.
+    (lower.contains("login.vk.ru") || lower.contains("login.vk.com"))
+        && (lower.contains("name=\"email\"")
+            || lower.contains("name=\"pass\"")
+            || lower.contains("id=\"login_submit\"")
+            || lower.contains("data-testid=\"login\""))
 }
 
 fn is_cdn_pdf_url(url: &str) -> bool {
@@ -824,5 +1165,33 @@ mod tests {
     fn appends_dl1_on_cdn() {
         let u = ensure_dl_query("https://psv4.vkuserphoto.ru/s/v1/d/x/Tome.pdf");
         assert!(u.ends_with("?dl=1"));
+    }
+
+    #[test]
+    fn normalizes_host_like_login_location() {
+        let next = normalize_redirect_location(
+            "https://vk.ru/doc1_2?hash=abc",
+            "login.vk.ru/?to=https://vk.ru/doc1_2",
+        )
+        .unwrap();
+        assert!(next.starts_with("https://login.vk.ru/"));
+        assert!(is_vk_login_url(&next));
+    }
+
+    #[test]
+    fn normalizes_protocol_relative_location() {
+        let next =
+            normalize_redirect_location("https://vk.ru/doc1", "//login.vk.ru/").unwrap();
+        assert_eq!(next, "https://login.vk.ru/");
+    }
+
+    #[test]
+    fn detects_login_urls() {
+        assert!(is_vk_login_url("https://login.vk.ru/"));
+        assert!(is_vk_login_url("https://vk.ru/login?u=1"));
+        assert!(!is_vk_login_url("https://vk.ru/doc1_2"));
+        assert!(!is_vk_login_url(
+            "https://psv4.vkuserphoto.ru/s/v1/d/x/Tome.pdf"
+        ));
     }
 }
