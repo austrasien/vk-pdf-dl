@@ -11,6 +11,16 @@ pub fn parse_topic(html: &str) -> Vec<PdfItem> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
+    // Current VK UI: attachments come from the embedded `board.getComments` JSON.
+    for item in super::embedded_api::pdfs_from_topic_comments(html) {
+        if seen.insert(item.url.clone()) {
+            out.push(item);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
     // Classic page_doc_row blocks
     if let Ok(row_sel) = Selector::parse(".page_doc_row, a.page_doc_row, .SecondaryAttachment") {
         for row in document.select(&row_sel) {

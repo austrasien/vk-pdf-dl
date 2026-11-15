@@ -148,6 +148,9 @@ pub fn absolute_vk_url(href: &str) -> String {
 }
 
 fn looks_like_login_wall(html: &str) -> bool {
+    if html.contains(r#""method":"board."#) {
+        return false;
+    }
     // Require a real topic anchor — the CSS file also contains the bare string `blst_title`.
     if html.contains(r#"class="blst_title""#)
         || html.contains("class='blst_title'")
@@ -198,7 +201,9 @@ fn fetch_html_with(client: &Client, url: &str) -> Result<String, VkError> {
 
 /// VK board pages declare `charset=windows-1251`; mis-decoding breaks title matching.
 fn decode_html_bytes(bytes: &[u8], content_type: &str, force_1251: bool) -> String {
-    let looks_1251 = force_1251
+    // VK's current UI declares `charset=utf-8`; older board pages were windows-1251.
+    let declared_utf8 = content_type.contains("utf-8") || content_type.contains("utf8");
+    let looks_1251 = (force_1251 && !declared_utf8)
         || content_type.contains("1251")
         || bytes
             .windows(20)
@@ -469,6 +474,8 @@ fn fetch_board_filtered(
 
     // Serial crawl: parallel bursts to VK often fail silently after search-engine traffic.
     let mut consecutive_failures = 0u32;
+    // VK's current UI ignores `?offset=` on board pages: stop once pages repeat.
+    let mut last_page_topics: Option<Vec<String>> = None;
     while page < total_pages {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -493,6 +500,11 @@ fn fetch_board_filtered(
                         parsed.len()
                     );
                 }
+                let topics: Vec<String> = parse_search(&html).into_iter().map(|s| s.url).collect();
+                if !topics.is_empty() && last_page_topics.as_ref() == Some(&topics) {
+                    break;
+                }
+                last_page_topics = Some(topics);
                 if !looks_like_login_wall(&html) {
                     push_matches(&html);
                 }
@@ -852,14 +864,18 @@ fn fetch_vk_board_search(
             "VK board search needs a logged-in session (login wall).".into(),
         ));
     }
+    if let Some(Err(msg)) = super::embedded_api::method_response(&html, "board.search") {
+        return Err(VkError::Message(format!("VK board search failed: {msg}")));
+    }
     let mut series = parse_search(&html);
     // Deduplicate + stable title sort.
     let mut seen = std::collections::HashSet::new();
     series.retain(|s| seen.insert(s.url.clone()));
+    // Titles matching the query first (comment-only hits like index topics after).
     series.sort_by(|a, b| {
-        a.title
-            .to_ascii_lowercase()
-            .cmp(&b.title.to_ascii_lowercase())
+        matches_query(&b.title, query)
+            .cmp(&matches_query(&a.title, query))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
     for s in &series {
         if cancel.load(Ordering::Relaxed) {
@@ -977,6 +993,16 @@ pub fn fetch_topic(topic_url: &str) -> Result<Vec<PdfItem>, VkError> {
                 new += 1;
             }
         }
+        // Current VK UI: page by the embedded `board.getComments` count.
+        if let Some((req_offset, n, total)) = super::embedded_api::topic_comments_paging(&html) {
+            let next = req_offset + n;
+            if n == 0 || next >= total || next <= offset {
+                break;
+            }
+            offset = next;
+            continue;
+        }
+
         // Empty first page is a real "no PDFs"; later empty pages end pagination.
         if new == 0 {
             break;

@@ -9,6 +9,21 @@ pub fn parse_search(html: &str) -> Vec<Series> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
+    // Current VK UI: results are embedded API JSON (`board.search` / `board.getTopics`).
+    let mut json_hits = Vec::new();
+    if let Some(Ok(resp)) = super::embedded_api::method_response(html, "board.search") {
+        json_hits.extend(super::embedded_api::series_from_board_search(&resp));
+    }
+    json_hits.extend(super::embedded_api::series_from_board_topics(html));
+    for s in json_hits {
+        if seen.insert(s.url.clone()) {
+            out.push(s);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
     // Prefer a tolerant scan: VK board HTML is large/messy and scraper sometimes
     // misses `a.blst_title` rows that a simple string scan still finds.
     parse_blst_titles_raw(html, &mut out, &mut seen);

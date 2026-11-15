@@ -1,4 +1,5 @@
 mod client;
+mod embedded_api;
 mod parse_search;
 mod parse_topic;
 mod web_search;
