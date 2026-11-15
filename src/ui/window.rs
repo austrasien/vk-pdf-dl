@@ -764,6 +764,7 @@ pub fn build_ui(app: &adw::Application) {
             for job in &jobs {
                 add_download_row(&state, job);
             }
+            sort_download_rows(&state);
             refresh_eta(&state);
             push_page(&state.nav, state.downloads_page.upcast_ref());
         });
@@ -857,6 +858,9 @@ pub fn build_ui(app: &adw::Application) {
                     }
                 }
             }
+        }
+        if changed {
+            sort_download_rows(&state_poll);
         }
         if changed || !state_poll.download_rows.borrow().is_empty() {
             refresh_eta(&state_poll);
@@ -1833,6 +1837,39 @@ fn add_download_row(state: &Rc<AppState>, job: &DownloadJob) {
             last_error: RefCell::new(None),
         },
     );
+}
+
+/// Display order: finished first, then active, then not started, failures last.
+fn phase_rank(phase: RowPhase) -> u8 {
+    match phase {
+        RowPhase::Done => 0,
+        RowPhase::Running => 1,
+        RowPhase::Paused => 2,
+        RowPhase::Queued => 3,
+        RowPhase::Failed => 4,
+    }
+}
+
+/// Reorder the download rows by phase, keeping enqueue order within a phase.
+fn sort_download_rows(state: &AppState) {
+    let rows = state.download_rows.borrow();
+    let mut order: Vec<(u8, u64, &GtkBox)> = rows
+        .iter()
+        .map(|(id, w)| (phase_rank(w.phase.get()), *id, &w.root))
+        .collect();
+    order.sort_by_key(|(rank, id, _)| (*rank, *id));
+    let mut prev: Option<&GtkBox> = None;
+    for (_, _, root) in order {
+        // Skip no-op moves so GTK doesn't relayout an already sorted list.
+        let already = match prev {
+            None => root.prev_sibling().is_none(),
+            Some(p) => root.prev_sibling().as_ref() == Some(p.upcast_ref::<gtk::Widget>()),
+        };
+        if !already {
+            state.downloads_list.reorder_child_after(root, prev);
+        }
+        prev = Some(root);
+    }
 }
 
 fn clear_download_rows(state: &AppState, only_done: bool) {
