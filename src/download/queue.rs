@@ -266,7 +266,7 @@ fn worker_loop(
             dest: Some(job.dest.clone()),
         }));
 
-        let result = match download_one(&client, &job, &event_tx, &queue) {
+        let result = match download_with_retries(&client, &job, &event_tx, &queue) {
             Err(code) if code == "vk_login_required" => {
                 // Stale cache: re-read Brave/Chrome/Firefox and retry once.
                 if let Some(fresh) = crate::browser_cookies::refresh_from_browsers() {
@@ -444,6 +444,41 @@ fn is_vk_login_url(url: &str) -> bool {
             && u.path().to_ascii_lowercase().starts_with("/login"))
 }
 
+/// Delays before each automatic retry of a transient network failure.
+const RETRY_DELAYS_SECS: [u64; 3] = [3, 10, 30];
+
+/// Network hiccups and VK CDN 5xx are often temporary (they cluster when several
+/// big files download in parallel). Client errors (4xx) and disk errors are not.
+fn is_transient(code: &str) -> bool {
+    code.starts_with("http:") && !code.contains("client error")
+}
+
+/// `download_one`, retried (resuming from the `.part`) on transient failures.
+fn download_with_retries(
+    client: &Client,
+    job: &DownloadJob,
+    event_tx: &Sender<DownloadEvent>,
+    queue: &Arc<DownloadQueue>,
+) -> Result<JobOutcome, String> {
+    let mut attempt = 0usize;
+    loop {
+        match download_one(client, job, event_tx, queue) {
+            Err(code) if is_transient(&code) && attempt < RETRY_DELAYS_SECS.len() => {
+                let wait = Duration::from_secs(RETRY_DELAYS_SECS[attempt]);
+                attempt += 1;
+                let start = std::time::Instant::now();
+                while start.elapsed() < wait {
+                    if queue.is_cancelled(job.id) || !queue.running.load(Ordering::SeqCst) {
+                        return Err(code);
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
 fn download_one(
     client: &Client,
     job: &DownloadJob,
@@ -512,7 +547,8 @@ fn download_one(
             return Ok(JobOutcome::Paused { downloaded, total });
         }
 
-        let n = resp.read(&mut buf).map_err(io_err)?;
+        // A failed read here is the network dropping mid-transfer, not the disk.
+        let n = resp.read(&mut buf).map_err(|e| format!("http:{e}"))?;
         if n == 0 {
             break;
         }
@@ -1134,6 +1170,15 @@ fn uuidish() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_errors_are_retried() {
+        assert!(is_transient("http:HTTP status server error (504 Gateway Time-out) for url (x)"));
+        assert!(is_transient("http:error sending request for url (x)"));
+        assert!(!is_transient("http:HTTP status client error (404 Not Found) for url (x)"));
+        assert!(!is_transient("io:No space left on device"));
+        assert!(!is_transient("html_instead_of_pdf"));
+    }
 
     #[test]
     fn extracts_doc_url_from_viewer_json() {

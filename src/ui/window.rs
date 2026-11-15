@@ -444,6 +444,10 @@ pub fn build_ui(app: &adw::Application) {
     let clear_all_dl_btn = Button::with_label(lang.hide_list());
     let clear_done_dl_btn = Button::with_label(lang.clear_done());
     let open_folder_dl_btn = Button::with_label(lang.open_download_folder());
+    // Let header labels ellipsize so a narrow tiled window can still shrink.
+    for b in [&clear_all_dl_btn, &clear_done_dl_btn, &open_folder_dl_btn] {
+        b.set_can_shrink(true);
+    }
     let status_downloads = Label::builder()
         .label("")
         .wrap(true)
@@ -469,6 +473,7 @@ pub fn build_ui(app: &adw::Application) {
     );
 
     let open_dl_btn = Button::with_label(lang.downloads());
+    open_dl_btn.set_can_shrink(true);
     search_header.pack_end(&open_dl_btn);
 
     nav.add(&search_page);
@@ -780,6 +785,9 @@ pub fn build_ui(app: &adw::Application) {
             match ev {
                 DownloadEvent::Progress(p) => {
                     if let Some(row) = state_poll.download_rows.borrow().get(&p.id) {
+                        if p.status != DownloadStatus::Failed {
+                            row.status.set_tooltip_text(None);
+                        }
                         match p.status {
                             DownloadStatus::Queued => {
                                 row.phase.set(RowPhase::Queued);
@@ -850,8 +858,9 @@ pub fn build_ui(app: &adw::Application) {
                                 row.bar.add_css_class("download-failed");
                                 let code = p.error.unwrap_or_else(|| "unknown".into());
                                 *row.last_error.borrow_mut() = Some(code.clone());
-                                row.status
-                                    .set_label(&lang.failed(&lang.download_error(&code)));
+                                let msg = lang.failed(&lang.download_error(&code));
+                                row.status.set_label(&msg);
+                                row.status.set_tooltip_text(Some(&msg));
                                 update_row_controls(lang, row);
                             }
                         }
@@ -1747,10 +1756,13 @@ fn update_selection_count(state: &AppState) {
 fn add_download_row(state: &Rc<AppState>, job: &DownloadJob) {
     let lang = state.lang.get();
     let bar = ProgressBar::builder().show_text(true).fraction(0.0).build();
+    // Errors can embed long CDN URLs: ellipsize so the row buttons stay on screen.
     let status = Label::builder()
         .label(lang.queued())
         .xalign(0.0)
         .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .width_chars(1)
         .css_classes(["dim-label"])
         .build();
     let open_btn = Button::builder()
@@ -1817,6 +1829,7 @@ fn add_download_row(state: &Rc<AppState>, job: &DownloadJob) {
             .label(&job.title)
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
             .build(),
     );
     box_.append(&bar);

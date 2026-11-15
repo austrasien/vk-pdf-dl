@@ -1,6 +1,6 @@
 [package]
 name = "vk-pdf-dl"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2021"
 description = "Native GTK4/libadwaita downloader for VK board PDF comics"
 license = "MIT"
