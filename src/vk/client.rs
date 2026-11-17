@@ -85,10 +85,13 @@ fn client_with_cookies(cookies: Option<&str>) -> Result<Client, VkError> {
         reqwest::header::ACCEPT_ENCODING,
         HeaderValue::from_static("gzip, deflate"),
     );
-    apply_cookie_header(&mut headers, cookies);
-    Ok(Client::builder()
+    let mut builder = Client::builder()
         .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if let Some(jar) = cookie_jar(cookies) {
+        builder = builder.cookie_provider(jar);
+    }
+    Ok(builder
         .timeout(std::time::Duration::from_secs(20))
         .pool_max_idle_per_host(BOARD_FETCH_PARALLEL)
         .build()?)
@@ -108,26 +111,41 @@ fn vk_board_client_with_cookies(cookies: Option<&str>) -> Result<Client, VkError
         reqwest::header::ACCEPT_LANGUAGE,
         HeaderValue::from_static("fr-FR,fr;q=0.9,en;q=0.8,ru;q=0.7"),
     );
-    apply_cookie_header(&mut headers, cookies);
-    Ok(Client::builder()
+    let mut builder = Client::builder()
         .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if let Some(jar) = cookie_jar(cookies) {
+        builder = builder.cookie_provider(jar);
+    }
+    Ok(builder
         .timeout(std::time::Duration::from_secs(20))
         .build()?)
 }
 
-fn apply_cookie_header(headers: &mut HeaderMap, cookies: Option<&str>) {
-    let Some(c) = cookies.map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let value = if c.contains('=') {
-        c.to_string()
+/// Seed a cookie jar with the browser session instead of a static `Cookie`
+/// header: when VK refreshes the session it bounces through
+/// `login.vk.ru?role=fast_return` → `login.php?act=slogin` → back, setting new
+/// cookies (`remixstlid`, …) on the way. A fixed header never sends them, so
+/// the client loops until reqwest gives up ("error following redirect").
+fn cookie_jar(cookies: Option<&str>) -> Option<Arc<reqwest::cookie::Jar>> {
+    let c = cookies.map(str::trim).filter(|s| !s.is_empty())?;
+    let jar = reqwest::cookie::Jar::default();
+    let pairs: Vec<String> = if c.contains('=') {
+        c.split(';')
+            .map(str::trim)
+            .filter(|p| p.contains('='))
+            .map(str::to_string)
+            .collect()
     } else {
-        format!("remixsid={c}")
+        vec![format!("remixsid={c}")]
     };
-    if let Ok(hv) = HeaderValue::from_str(&value) {
-        headers.insert(reqwest::header::COOKIE, hv);
+    for (host, domain) in [("https://vk.ru/", ".vk.ru"), ("https://vk.com/", ".vk.com")] {
+        let Ok(url) = host.parse::<Url>() else { continue };
+        for pair in &pairs {
+            jar.add_cookie_str(&format!("{pair}; Domain={domain}; Path=/"), &url);
+        }
     }
+    Some(Arc::new(jar))
 }
 
 pub fn board_url(board_id: &str) -> String {
