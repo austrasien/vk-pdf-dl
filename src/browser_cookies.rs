@@ -215,18 +215,20 @@ fn read_chromium_vk_cookies(db_path: &Path, secret_app: &str, label: &str) -> Op
 
     // Pull the full VK session surface Brave actually sends — remixsid alone is not
     // enough for /doc… (VK 302s to login.vk.ru). Prefer one host's coherent set.
+    // `p` / `sui` live on login.vk.ru: VK's `role=fast` re-login needs them to
+    // refresh a stale remixsid, otherwise it drops the session and lands on `/`.
     let mut stmt = conn
         .prepare(
             "SELECT host_key, name, encrypted_value, COALESCE(last_access_utc, 0)
              FROM cookies
              WHERE (host_key LIKE '%vk.ru%' OR host_key LIKE '%vk.com%')
-               AND host_key NOT LIKE '%login.%'
+               AND (host_key NOT LIKE '%login.%' OR name IN ('p', 'sui'))
                AND host_key NOT LIKE '%id.vk%'
                AND host_key NOT LIKE '%bid.vk%'
                AND host_key NOT LIKE 'dev.vk%'
                AND (
                     name LIKE 'remix%'
-                 OR name IN ('httoken')
+                 OR name IN ('httoken', 'p', 'sui')
                )
              ORDER BY last_access_utc DESC",
         )
@@ -352,6 +354,8 @@ fn is_useful_vk_cookie_name(name: &str) -> bool {
             | "remixsf"
             | "remixseenads"
             | "httoken"
+            | "p"
+            | "sui"
     )
 }
 
@@ -546,8 +550,12 @@ fn read_firefox_vk_cookies(db_path: &Path) -> Option<CookieHit> {
         .prepare(
             "SELECT host, name, value, COALESCE(lastAccessed, 0)
              FROM moz_cookies
-             WHERE name IN ('remixsid','remixnsid','remixstid','remixstlid','remixlgck','remixlang','remixdt')
-               AND (host LIKE '%vk.ru%' OR host LIKE '%vk.com%')
+             WHERE (host LIKE '%vk.ru%' OR host LIKE '%vk.com%')
+               AND (
+                    (name IN ('remixsid','remixnsid','remixstid','remixstlid','remixlgck','remixlang','remixdt')
+                     AND host NOT LIKE '%login.%')
+                 OR (name IN ('p','sui') AND host LIKE '%login.vk.%')
+               )
              ORDER BY lastAccessed DESC",
         )
         .ok()?;
@@ -587,6 +595,8 @@ fn read_firefox_vk_cookies(db_path: &Path) -> Option<CookieHit> {
         "remixlgck",
         "remixlang",
         "remixdt",
+        "p",
+        "sui",
     ] {
         if let Some((v, _)) = values.get(k) {
             parts.push(format!("{k}={v}"));

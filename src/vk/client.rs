@@ -127,7 +127,9 @@ fn vk_board_client_with_cookies(cookies: Option<&str>) -> Result<Client, VkError
 /// `login.vk.ru?role=fast_return` → `login.php?act=slogin` → back, setting new
 /// cookies (`remixstlid`, …) on the way. A fixed header never sends them, so
 /// the client loops until reqwest gives up ("error following redirect").
-fn cookie_jar(cookies: Option<&str>) -> Option<Arc<reqwest::cookie::Jar>> {
+/// The jar also carries `login.vk.ru`'s `p` / `sui`, which the fast re-login
+/// needs to mint a fresh `remixsid` once the browser's one has gone stale.
+pub(crate) fn cookie_jar(cookies: Option<&str>) -> Option<Arc<reqwest::cookie::Jar>> {
     let c = cookies.map(str::trim).filter(|s| !s.is_empty())?;
     let jar = reqwest::cookie::Jar::default();
     let pairs: Vec<String> = if c.contains('=') {

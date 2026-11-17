@@ -332,26 +332,16 @@ fn build_client(cookies: Option<&str>) -> Result<Client, reqwest::Error> {
         HeaderValue::from_static("fr-FR,fr;q=0.9,en;q=0.8,ru;q=0.7"),
     );
 
-    if let Some(c) = cookies.map(str::trim).filter(|s| !s.is_empty()) {
-        let value = if c.contains('=') {
-            c.to_string()
-        } else {
-            format!("remixsid={c}")
-        };
-        // Prefer an explicit Cookie header over a jar: jar + auto-redirect interacted
-        // badly with login.vk.ru, and a dead remixsid must still surface as 302 we handle.
-        if let Ok(hv) = HeaderValue::from_str(&value) {
-            headers.insert(reqwest::header::COOKIE, hv);
-        }
-    }
-
-    // Policy::none MUST stay last among policy knobs: we follow redirects manually in
-    // `get_follow` (VK sometimes emits host-like Location values that break reqwest).
-    Client::builder()
+    // Redirects are still followed by hand (`get_follow`), but cookies go through a
+    // jar so the ones VK sets during its `role=fast` re-login are sent back.
+    let mut builder = Client::builder()
         .default_headers(headers)
         .timeout(Duration::from_secs(300))
-        .redirect(Policy::none())
-        .build()
+        .redirect(Policy::none());
+    if let Some(jar) = crate::vk::cookie_jar(cookies) {
+        builder = builder.cookie_provider(jar);
+    }
+    builder.build()
 }
 
 /// GET with manual redirect following. Maps VK login walls to `vk_login_required`.
@@ -371,6 +361,7 @@ fn get_follow_with_range(
 ) -> Result<Response, String> {
     let mut current = url.to_string();
     let mut referer = referer.to_string();
+    let mut login_hops = 0usize;
     for _ in 0..16 {
         let mut req = client
             .get(&current)
@@ -392,6 +383,15 @@ fn get_follow_with_range(
             .ok_or_else(|| "http:redirect without Location".to_string())?;
         let next = normalize_redirect_location(&current, loc)?;
         if is_vk_login_url(&next) {
+            // VK refreshes a stale remixsid via login.vk.ru (`role=fast`) and
+            // login.php?act=slogin, then bounces back to the original URL. Let
+            // that round-trip happen; anything else is a real login wall.
+            login_hops += 1;
+            if !is_vk_fast_relogin(&next) || login_hops > 4 {
+                return Err("vk_login_required".into());
+            }
+        } else if is_vk_login_url(&current) && is_vk_home(&next) {
+            // Fast re-login failed: VK dropped the session and sends us home.
             return Err("vk_login_required".into());
         }
         referer = current;
@@ -442,6 +442,24 @@ fn is_vk_login_url(url: &str) -> bool {
         || host.ends_with(".login.vk.com")
         || ((host == "vk.ru" || host == "vk.com" || host == "m.vk.ru" || host == "m.vk.com")
             && u.path().to_ascii_lowercase().starts_with("/login"))
+}
+
+/// `login.vk.ru/?role=fast…` and `login.php?act=slogin&role=fast…` hops.
+fn is_vk_fast_relogin(url: &str) -> bool {
+    let Ok(u) = Url::parse(url) else {
+        return false;
+    };
+    u.query_pairs()
+        .any(|(k, v)| k == "role" && (v == "fast" || v == "fast_return"))
+}
+
+fn is_vk_home(url: &str) -> bool {
+    let Ok(u) = Url::parse(url) else {
+        return false;
+    };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    matches!(host.as_str(), "vk.ru" | "vk.com" | "m.vk.ru" | "m.vk.com")
+        && matches!(u.path(), "" | "/" | "/feed")
 }
 
 /// Delays before each automatic retry of a transient network failure.
