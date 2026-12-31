@@ -509,15 +509,16 @@ fn download_one(
         fs::create_dir_all(parent).map_err(io_err)?;
     }
 
-    let url = resolve_real_pdf_url(client, &job.url)?;
-
     // Resume when a previous attempt left bytes behind.
     let existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    let mut resp = get_follow_with_range(client, &url, &job.url, existing)?;
+    let mut resp = open_pdf(client, &job.url, existing)?;
     let status = resp.status();
 
     // Server says the requested range is past the end: the `.part` already holds everything.
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
+        if content_range_total(&resp) != Some(existing) {
+            return Err("http:invalid range".into());
+        }
         fs::rename(&part_path, &job.dest).map_err(io_err)?;
         return Ok(JobOutcome::Done {
             downloaded: existing,
@@ -526,6 +527,16 @@ fn download_one(
     }
 
     let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
+    if resumed {
+        let range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !range.starts_with(&format!("bytes {existing}-")) {
+            return Err("http:invalid range".into());
+        }
+    }
     resp = resp.error_for_status().map_err(http_err)?;
 
     let ctype = resp
@@ -656,6 +667,10 @@ pub fn probe_doc_download(doc_url: &str) -> String {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
             ));
+            if is_download_response(&resp) {
+                out.push_str("viewer=direct_download\n");
+                return out;
+            }
             match resp.text() {
                 Ok(html) => {
                     out.push_str(&format!(
@@ -769,13 +784,10 @@ pub fn probe_doc_download(doc_url: &str) -> String {
                         }
                     } else {
                         out.push_str("cdn=none\n");
-                        match resolve_real_pdf_url(&client, doc_url) {
+                        match open_pdf(&client, doc_url, 0) {
                             Ok(u) => out.push_str(&format!(
                                 "resolve_ok host={}\n",
-                                Url::parse(&u)
-                                    .ok()
-                                    .and_then(|x| x.host_str().map(|s| s.to_string()))
-                                    .unwrap_or_else(|| "?".into())
+                                u.url().host_str().unwrap_or("?")
                             )),
                             Err(e) => out.push_str(&format!("resolve_err={e}\n")),
                         }
@@ -821,22 +833,45 @@ fn content_range_total(resp: &reqwest::blocking::Response) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
-/// Open the VK doc viewer page, read `docUrl` (psv4 CDN), else fall back to api=1&no_preview=1.
-fn resolve_real_pdf_url(client: &Client, doc_url: &str) -> Result<String, String> {
-    // Already a CDN direct link
+fn is_download_response(resp: &Response) -> bool {
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/pdf" | "application/octet-stream" | "binary/octet-stream"
+    ) || (mime.is_empty() && is_cdn_pdf_url(resp.url().as_str()))
+}
+
+// Keep the first binary response open so the progress loop consumes it directly.
+fn open_pdf(client: &Client, doc_url: &str, existing: u64) -> Result<Response, String> {
     if is_cdn_pdf_url(doc_url) {
-        return Ok(ensure_dl_query(doc_url));
+        return get_follow_with_range(client, &ensure_dl_query(doc_url), doc_url, existing);
     }
 
     // Session cookies are freshest on vk.ru; vk.com often 302s to login with the same jar.
     let viewer = absolute_doc_url(doc_url)
         .replacen("https://vk.com/", "https://vk.ru/", 1)
         .replacen("http://vk.com/", "https://vk.ru/", 1);
-    let html = get_follow(client, &viewer, "https://vk.ru/")?
+    let response = get_follow(client, &viewer, "https://vk.ru/")?
         .error_for_status()
-        .map_err(http_err)?
-        .text()
         .map_err(http_err)?;
+    if is_download_response(&response) {
+        if existing == 0 {
+            return Ok(response);
+        }
+        let direct = response.url().to_string();
+        drop(response);
+        return get_follow_with_range(client, &direct, &viewer, existing);
+    }
+    let html = response.text().map_err(http_err)?;
 
     if viewer_doc_url_is_blocked(&html) {
         return Err("vk_login_required".into());
@@ -851,45 +886,22 @@ fn resolve_real_pdf_url(client: &Client, doc_url: &str) -> Result<String, String
     // Prefer a CDN link that actually looks like a PDF (skip jpg/png previews).
     if let Some(cdn) = extract_doc_url_from_viewer(&html) {
         if cdn_looks_like_pdf(&cdn, &html) {
-            return Ok(ensure_dl_query(&cdn));
+            return get_follow_with_range(client, &ensure_dl_query(&cdn), doc_url, existing);
         }
     }
 
     // Fallback: api=1&no_preview=1 often streams the real PDF bytes.
     let api_url = append_query(&viewer, &[("api", "1"), ("no_preview", "1")]);
-    let probe = get_follow(client, &api_url, &viewer)?;
-    let status = probe.status();
-    let final_url = probe.url().clone();
-    if status.is_success() {
-        let ctype = probe
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ctype.contains("pdf")
-            || is_cdn_pdf_url(final_url.as_str())
-            || final_url.as_str().to_ascii_lowercase().contains(".pdf")
-        {
-            drop(probe);
-            return Ok(if ctype.contains("pdf") && final_url.as_str().contains("api=1") {
-                final_url.to_string()
-            } else if ctype.contains("pdf") {
-                // Body was the PDF itself at this URL.
-                api_url
-            } else {
-                final_url.to_string()
-            });
-        }
-        // Even without a PDF content-type, this endpoint is the classic download URL.
-        // Let download_one verify the magic bytes.
-        if ctype.contains("octet-stream") || ctype.is_empty() || ctype.contains("binary") {
-            drop(probe);
-            return Ok(api_url);
-        }
+    let probe = get_follow_with_range(client, &api_url, &viewer, existing)?;
+    if probe.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        || (probe.status().is_success()
+            && (is_download_response(&probe)
+                || !probe.headers().contains_key(reqwest::header::CONTENT_TYPE)
+                || is_cdn_pdf_url(probe.url().as_str())
+                || probe.url().path().to_ascii_lowercase().ends_with(".pdf")))
+    {
+        return Ok(probe);
     }
-    drop(probe);
-
     Err("no_doc_url".into())
 }
 
@@ -1188,6 +1200,76 @@ fn uuidish() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_pdf_reports_progress_before_eof_and_resumes() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("vk-test-{}-{}", std::process::id(), addr.port()));
+        fs::create_dir(&dir).unwrap();
+        let queue = DownloadQueue::start(dir.clone());
+        let job = DownloadJob {
+            id: 1,
+            title: "test".into(),
+            url: format!("http://{addr}/doc"),
+            dest: dir.join("test.pdf"),
+            status: DownloadStatus::Running,
+            downloaded: 0,
+            total: None,
+            error: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for request in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if request == 2 {
+                    assert!(headers.to_lowercase().contains("range: bytes=4-"));
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Type: application/pdf\r\nContent-Range: bytes 4-6/7\r\nContent-Length: 3\r\n\r\nabc").unwrap();
+                    return;
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 262147\r\nConnection: close\r\n\r\n").unwrap();
+                if request == 0 {
+                    stream.write_all(b"%PDF").unwrap();
+                    stream.write_all(&vec![0; 262144 - 4]).unwrap();
+                    let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(
+                        matches!(event, DownloadEvent::Progress(p) if p.downloaded == 262144 && p.total == Some(262147))
+                    );
+                    stream.write_all(b"end").unwrap();
+                }
+            }
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        download_one(&client, &job, &tx, &queue).unwrap();
+        assert_eq!(fs::metadata(&job.dest).unwrap().len(), 262147);
+        fs::rename(&job.dest, part_path_for(&job.dest)).unwrap();
+        File::options()
+            .write(true)
+            .open(part_path_for(&job.dest))
+            .unwrap()
+            .set_len(4)
+            .unwrap();
+        download_one(&client, &job, &tx, &queue).unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(&job.dest).unwrap(), b"%PDFabc");
+        queue.shutdown();
+        fs::remove_file(job.dest).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn transient_errors_are_retried() {
